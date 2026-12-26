@@ -764,6 +764,18 @@ namespace remote_connect {
     return save_settings(*latest) || load_settings(false) == latest;
   }
 
+  // Under service_mutex. A stopped core must not be revived by the supervisor.
+  static bool
+  stop_for_settings_locked() {
+    if (!stop_locked()) return false;
+    lan_enrollment.clear_approvals();
+    restore_pending = false;
+    retry_at.reset();
+    healthy_since.reset();
+    retry_delay = first_retry_delay;
+    return true;
+  }
+
   // Called under pairing_mutex by startup, explicit apply, or a pending retry.
   static settings_result_e
   apply_settings(settings_t on_disk, start_reason_e reason) {
@@ -782,15 +794,10 @@ namespace remote_connect {
     next.peer.clear();
     if (next.easytier_enabled && !confighttp::credentials_exist()) {
       std::lock_guard lock(service_mutex);
-      if (!stop_locked()) {
+      if (!stop_for_settings_locked()) {
         queue_retry_settings(on_disk);
         return settings_result_e::retry_pending;
       }
-      lan_enrollment.clear_approvals();
-      restore_pending = false;
-      retry_at.reset();
-      healthy_since.reset();
-      retry_delay = first_retry_delay;
       next.easytier_enabled = false;
       disk_settings = on_disk;
       settings = std::move(next);
@@ -815,16 +822,9 @@ namespace remote_connect {
         return settings_result_e::invalid;
       }
       // A replacement Sunshine can inherit a core even before it reads its settings.
-      if (changed || !next.easytier_enabled) {
-        if (!stop_locked()) {
-          queue_retry_settings(on_disk);
-          return settings_result_e::retry_pending;
-        }
-        lan_enrollment.clear_approvals();
-        restore_pending = false;
-        retry_at.reset();
-        healthy_since.reset();
-        retry_delay = first_retry_delay;
+      if ((changed || !next.easytier_enabled) && !stop_for_settings_locked()) {
+        queue_retry_settings(on_disk);
+        return settings_result_e::retry_pending;
       }
       disk_settings = on_disk;
       settings = std::move(next);
@@ -908,10 +908,20 @@ namespace remote_connect {
     const auto effective = with_startup_overrides(*candidate);
     if (effective.easytier_enabled != enabled) return settings_result_e::startup_override;
     if (enabled && effective.custom_peer.empty()) return settings_result_e::custom_peer_required;
-    // If credentials are missing, apply_settings still needs to stop any
-    // running core, but the failed enable request must not be persisted.
-    const bool can_save = !enabled || confighttp::credentials_exist();
-    if (can_save && (!can_save_switch(*candidate) || !save_settings(*candidate))) return settings_result_e::invalid;
+    if (enabled && !confighttp::credentials_exist()) {
+      // Stop any existing core without accepting the rejected switch or
+      // replacing a previously accepted retry with the unsaved candidate.
+      std::lock_guard lock(service_mutex);
+      if (stop_for_settings_locked()) {
+        if (settings) settings->easytier_enabled = false;
+      }
+      else if (!retry_settings) {
+        queue_retry_settings(disk_settings);
+        retry_changed.notify_all();
+      }
+      return settings_result_e::credentials_required;
+    }
+    if (!can_save_switch(*candidate) || !save_settings(*candidate)) return settings_result_e::invalid;
     return apply_accepted_settings(*candidate);
   }
 
@@ -1001,9 +1011,9 @@ namespace remote_connect {
       return settings_result_e::stop_confirmation_required;
     }
 
-    // Legacy files can have enabled=true without any bound peer. Binding a
-    // first peer is a catalogue edit, and the host switch stays off.
-    const bool disable = apply_bindings && (primary.empty() || accepted.custom_peer.empty());
+    // Keep an unbound legacy host off, but count a temporary startup peer
+    // when deciding whether the host already has a binding.
+    const bool disable = apply_bindings && (primary.empty() || with_startup_overrides(accepted).custom_peer.empty());
     if (catalogue_changed || bindings_changed || (disable && candidate->easytier_enabled)) {
       candidate->saved_peers = std::move(saved_peers);
       candidate->peer_names = std::move(normalized_names);

@@ -503,6 +503,30 @@ TEST(RemoteConnectService, StartupPeerAllowsReenablingWithoutSavingTheTemporaryA
   }
 }
 
+TEST(RemoteConnectService, FirstSavedBindingKeepsAnActiveStartupPeerRunning) {
+  for (const auto key : { "remote_connect_peer", "remote_connect_custom_peer" }) {
+    SCOPED_TRACE(key);
+    ASSERT_NO_FATAL_FAILURE(configure_remote_connect());
+    auto saved = *load_settings(false);
+    saved.custom_peer.clear();
+    saved.saved_peers.clear();
+    ASSERT_TRUE(save_settings(saved));
+    config::overrides[key] = "temporary.example:11010";
+    ASSERT_EQ(start_if_enabled(), settings_result_e::applied);
+    ASSERT_TRUE(remote_connect::status().running);
+
+    const std::string peer = "udp://saved.example:11010";
+    ASSERT_EQ(set_peer_configuration({ peer }, {}, { peer }, peer_configuration_t {}), settings_result_e::applied);
+    saved.peer = saved.custom_peer = peer;
+    saved.saved_peers = { peer };
+    EXPECT_EQ(load_settings(false), saved);
+    EXPECT_TRUE(remote_connect::status().enabled);
+    EXPECT_TRUE(remote_connect::status().running);
+    EXPECT_EQ(runtime_start_calls.load(), 1);
+    EXPECT_EQ(last_started_discovery_peers, std::vector<std::string> { "udp://temporary.example:11010" });
+  }
+}
+
 TEST(RemoteConnectService, ConflictingStartupSwitchRejectsWritesInBothDirections) {
   for (const auto forced : { true, false }) {
     ASSERT_NO_FATAL_FAILURE(configure_remote_connect());
@@ -1089,6 +1113,51 @@ TEST(RemoteConnectService, MissingWebUiCredentialsStopsAndPreventsRemoteAccess) 
   EXPECT_EQ(reload_settings(), settings_result_e::applied);
   EXPECT_TRUE(remote_connect::status().running);
   EXPECT_EQ(runtime_start_calls.load(), 2);
+}
+
+TEST(RemoteConnectService, RejectedEnableDoesNotStartTheHostOnALaterDeviceOrPeerEdit) {
+  ASSERT_NO_FATAL_FAILURE(configure_remote_connect());
+  ASSERT_TRUE(device_record_store::store(device_record_path(), stable_record({ device("phone", 0x11, 0x43) })));
+  auto saved = *load_settings(false);
+  saved.easytier_enabled = false;
+  ASSERT_TRUE(save_settings(saved));
+  config::sunshine.username.clear();
+  config::sunshine.password.clear();
+  ASSERT_EQ(start_if_enabled(), settings_result_e::applied);
+  ASSERT_EQ(set_enabled(true), settings_result_e::credentials_required);
+  EXPECT_EQ(load_settings(false), saved);
+  EXPECT_FALSE(remote_connect::status().apply_pending);
+
+  config::sunshine.username = "test-user";
+  config::sunshine.password = "test-password";
+  ASSERT_EQ(set_device_enabled("phone", false), settings_result_e::applied);
+  EXPECT_FALSE(remote_connect::status().enabled);
+  ASSERT_EQ(set_custom_peer("different.example:11010"), settings_result_e::applied);
+  EXPECT_FALSE(load_settings(false)->easytier_enabled);
+  EXPECT_FALSE(remote_connect::status().running);
+  EXPECT_EQ(runtime_start_attempts, 0);
+  ASSERT_EQ(set_enabled(true), settings_result_e::applied);
+  EXPECT_TRUE(remote_connect::status().running);
+}
+
+TEST(RemoteConnectService, RejectedEnablePreservesAPendingStop) {
+  ASSERT_NO_FATAL_FAILURE(configure_remote_connect());
+  ASSERT_TRUE(device_record_store::store(device_record_path(), stable_record({ device("phone", 0x11, 0x43) })));
+  ASSERT_EQ(start_if_enabled(), settings_result_e::applied);
+  runtime_stop_allowed = false;
+  EXPECT_EQ(set_enabled(false), settings_result_e::retry_pending);
+  config::sunshine.password.clear();
+  EXPECT_EQ(set_enabled(true), settings_result_e::credentials_required);
+  runtime_stop_allowed = true;
+  EXPECT_TRUE(remote_connect::status().apply_pending);
+  EXPECT_FALSE(remote_connect::status().enabled);
+
+  config::sunshine.password = "test-password";
+  ASSERT_EQ(set_device_enabled("phone", false), settings_result_e::applied);
+  EXPECT_FALSE(remote_connect::status().apply_pending);
+  EXPECT_FALSE(remote_connect::status().running);
+  EXPECT_FALSE(load_settings(false)->easytier_enabled);
+  EXPECT_EQ(runtime_start_calls.load(), 1);
 }
 
 TEST(RemoteConnectService, ResetNetworkRotatesCredentialsAndRevokesDevices) {
